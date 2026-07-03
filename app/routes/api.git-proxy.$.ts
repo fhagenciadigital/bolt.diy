@@ -1,7 +1,7 @@
 import { json } from '@remix-run/cloudflare';
 import type { ActionFunctionArgs, LoaderFunctionArgs } from '@remix-run/cloudflare';
 
-// Allowed headers to forward to the target server
+// Headers accepted from browser/preflight.
 const ALLOW_HEADERS = [
   'accept-encoding',
   'accept-language',
@@ -22,7 +22,18 @@ const ALLOW_HEADERS = [
   'x-requested-with',
 ];
 
-// Headers to expose from the target server's response
+/*
+ * Headers that are safe to forward automatically to the remote Git provider.
+ *
+ * IMPORTANT:
+ * Do not forward the inbound "authorization" header directly.
+ * When Bolt is behind Traefik Basic Auth, that header belongs to the reverse proxy,
+ * not to GitHub/GitLab. Forwarding it leaks the proxy credentials to the Git remote
+ * and causes clone/auth loops.
+ */
+const FORWARD_HEADERS = ALLOW_HEADERS.filter((header) => header !== 'authorization' && header !== 'x-authorization');
+
+// Headers to expose from the target server's response.
 const EXPOSE_HEADERS = [
   'accept-ranges',
   'age',
@@ -38,11 +49,43 @@ const EXPOSE_HEADERS = [
   'server',
   'transfer-encoding',
   'vary',
+  'www-authenticate',
   'x-github-request-id',
   'x-redirected-url',
 ];
 
-// Handle all HTTP methods
+function getCorsOrigin(request: Request) {
+  return request.headers.get('Origin') || '*';
+}
+
+function setCorsHeaders(headers: Headers, request: Request) {
+  const origin = getCorsOrigin(request);
+
+  headers.set('Access-Control-Allow-Origin', origin);
+  headers.set('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
+  headers.set('Access-Control-Allow-Headers', ALLOW_HEADERS.join(', '));
+  headers.set('Access-Control-Expose-Headers', EXPOSE_HEADERS.join(', '));
+  headers.set('Access-Control-Max-Age', '86400');
+
+  if (origin !== '*') {
+    headers.set('Access-Control-Allow-Credentials', 'true');
+    headers.append('Vary', 'Origin');
+  }
+}
+
+function redactedHeaders(headers: Headers) {
+  const entries = Object.fromEntries(headers.entries());
+
+  for (const key of Object.keys(entries)) {
+    if (['authorization', 'x-authorization'].includes(key.toLowerCase())) {
+      entries[key] = '***REDACTED***';
+    }
+  }
+
+  return entries;
+}
+
+// Handle all HTTP methods.
 export async function action({ request, params }: ActionFunctionArgs) {
   return handleProxyRequest(request, params['*']);
 }
@@ -57,22 +100,19 @@ async function handleProxyRequest(request: Request, path: string | undefined) {
       return json({ error: 'Invalid proxy URL format' }, { status: 400 });
     }
 
-    // Handle CORS preflight request
+    // Handle CORS preflight request.
     if (request.method === 'OPTIONS') {
+      const responseHeaders = new Headers();
+      setCorsHeaders(responseHeaders, request);
+
       return new Response(null, {
         status: 200,
-        headers: {
-          'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
-          'Access-Control-Allow-Headers': ALLOW_HEADERS.join(', '),
-          'Access-Control-Expose-Headers': EXPOSE_HEADERS.join(', '),
-          'Access-Control-Max-Age': '86400',
-        },
+        headers: responseHeaders,
       });
     }
 
-    // Extract domain and remaining path
-    const parts = path.match(/([^\/]+)\/?(.*)/);
+    // Extract domain and remaining path.
+    const parts = path.match(/([^/]+)\/?(.*)/);
 
     if (!parts) {
       return json({ error: 'Invalid path format' }, { status: 400 });
@@ -81,67 +121,64 @@ async function handleProxyRequest(request: Request, path: string | undefined) {
     const domain = parts[1];
     const remainingPath = parts[2] || '';
 
-    // Reconstruct the target URL with query parameters
+    // Reconstruct the target URL with query parameters.
     const url = new URL(request.url);
     const targetURL = `https://${domain}/${remainingPath}${url.search}`;
 
-    console.log('Target URL:', targetURL);
+    console.log('Git proxy target URL:', targetURL);
 
-    // Filter and prepare headers
+    // Filter and prepare headers.
     const headers = new Headers();
 
-    // Only forward allowed headers
-    for (const header of ALLOW_HEADERS) {
+    // Forward only safe headers.
+    for (const header of FORWARD_HEADERS) {
       if (request.headers.has(header)) {
         headers.set(header, request.headers.get(header)!);
       }
     }
 
-    // Set the host header
+    /*
+     * Git authentication must be sent from the client as x-authorization.
+     * The proxy then maps it to Authorization for the remote Git provider.
+     * This avoids confusing reverse-proxy Basic Auth with GitHub/GitLab auth.
+     */
+    const gitAuthorization = request.headers.get('x-authorization');
+
+    if (gitAuthorization) {
+      headers.set('Authorization', gitAuthorization);
+    }
+
+    // Set the host header for the remote Git provider.
     headers.set('Host', domain);
 
-    // Set Git user agent if not already present
+    // Set Git user agent if not already present.
     if (!headers.has('user-agent') || !headers.get('user-agent')?.startsWith('git/')) {
       headers.set('User-Agent', 'git/@isomorphic-git/cors-proxy');
     }
 
-    console.log('Request headers:', Object.fromEntries(headers.entries()));
+    console.log('Git proxy request headers:', redactedHeaders(headers));
 
-    // Prepare fetch options
-    const fetchOptions: RequestInit = {
+    const fetchOptions: RequestInit & { duplex?: 'half' } = {
       method: request.method,
       headers,
       redirect: 'follow',
     };
 
-    // Add body for non-GET/HEAD requests
+    // Add body for non-GET/HEAD requests.
     if (!['GET', 'HEAD'].includes(request.method)) {
       fetchOptions.body = request.body;
       fetchOptions.duplex = 'half';
-
-      /*
-       * Note: duplex property is removed to ensure TypeScript compatibility
-       * across different environments and versions
-       */
     }
 
-    // Forward the request to the target URL
     const response = await fetch(targetURL, fetchOptions);
 
-    console.log('Response status:', response.status);
+    console.log('Git proxy response status:', response.status);
 
-    // Create response headers
     const responseHeaders = new Headers();
+    setCorsHeaders(responseHeaders, request);
 
-    // Add CORS headers
-    responseHeaders.set('Access-Control-Allow-Origin', '*');
-    responseHeaders.set('Access-Control-Allow-Methods', 'POST, GET, OPTIONS');
-    responseHeaders.set('Access-Control-Allow-Headers', ALLOW_HEADERS.join(', '));
-    responseHeaders.set('Access-Control-Expose-Headers', EXPOSE_HEADERS.join(', '));
-
-    // Copy exposed headers from the target response
+    // Copy exposed headers from the target response.
     for (const header of EXPOSE_HEADERS) {
-      // Skip content-length as we'll use the original response's content-length
       if (header === 'content-length') {
         continue;
       }
@@ -151,21 +188,20 @@ async function handleProxyRequest(request: Request, path: string | undefined) {
       }
     }
 
-    // If the response was redirected, add the x-redirected-url header
     if (response.redirected) {
       responseHeaders.set('x-redirected-url', response.url);
     }
 
-    console.log('Response headers:', Object.fromEntries(responseHeaders.entries()));
+    console.log('Git proxy response headers:', redactedHeaders(responseHeaders));
 
-    // Return the response with the target's body stream piped directly
     return new Response(response.body, {
       status: response.status,
       statusText: response.statusText,
       headers: responseHeaders,
     });
   } catch (error) {
-    console.error('Proxy error:', error);
+    console.error('Git proxy error:', error);
+
     return json(
       {
         error: 'Proxy error',

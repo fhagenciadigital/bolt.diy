@@ -6,26 +6,72 @@ import http from 'isomorphic-git/http/web';
 import Cookies from 'js-cookie';
 import { toast } from 'react-toastify';
 
-const lookupSavedPassword = (url: string) => {
-  const domain = url.split('/')[2];
-  const gitCreds = Cookies.get(`git:${domain}`);
-
-  if (!gitCreds) {
+const lookupGitHubConnectionAuth = (domain: string): GitAuth | null => {
+  if (domain !== 'github.com' || typeof window === 'undefined') {
     return null;
   }
 
   try {
-    const { username, password } = JSON.parse(gitCreds || '{}');
-    return { username, password };
+    const connectionRaw = window.localStorage.getItem('github_connection');
+
+    if (!connectionRaw) {
+      return null;
+    }
+
+    const connection = JSON.parse(connectionRaw);
+    const token = connection?.token;
+    const username = connection?.user?.login || 'x-access-token';
+
+    if (!token) {
+      return null;
+    }
+
+    return { username, password: token };
   } catch (error) {
-    console.log(`Failed to parse Git Cookie ${error}`);
+    console.log(`Failed to read GitHub connection from localStorage: ${error}`);
     return null;
   }
+};
+
+const lookupSavedPassword = (url: string): GitAuth | null => {
+  const domain = url.split('/')[2];
+  const gitCreds = Cookies.get(`git:${domain}`);
+
+  if (gitCreds) {
+    try {
+      const { username, password } = JSON.parse(gitCreds || '{}');
+
+      if (username && password) {
+        return { username, password };
+      }
+    } catch (error) {
+      console.log(`Failed to parse Git Cookie ${error}`);
+    }
+  }
+
+  return lookupGitHubConnectionAuth(domain);
 };
 
 const saveGitAuth = (url: string, auth: GitAuth) => {
   const domain = url.split('/')[2];
   Cookies.set(`git:${domain}`, JSON.stringify(auth));
+};
+
+const setGitAuthorizationHeader = (headers: Record<string, string>, auth: GitAuth) => {
+  const username = auth.username || 'x-access-token';
+  const password = auth.password || '';
+
+  if (!password) {
+    return;
+  }
+
+  /*
+   * Do not use the Authorization header on the browser -> Bolt request.
+   * In reverse-proxy setups with Basic Auth, Authorization can belong to Traefik.
+   * Send Git auth as x-authorization and let /api/git-proxy map it to Authorization
+   * only for the remote Git provider.
+   */
+  headers['x-authorization'] = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
 };
 
 export function useGit() {
@@ -71,7 +117,7 @@ export function useGit() {
       const auth = lookupSavedPassword(url);
 
       if (auth) {
-        headers.Authorization = `Basic ${Buffer.from(`${auth.username}:${auth.password}`).toString('base64')}`;
+        setGitAuthorizationHeader(headers, auth);
       }
 
       try {
@@ -109,6 +155,11 @@ export function useGit() {
                 username: prompt('Enter username') || '',
                 password: prompt('Enter password or personal access token') || '',
               };
+
+              if (auth.username && auth.password) {
+                saveGitAuth(baseUrl, auth);
+              }
+
               return auth;
             } else {
               return { cancel: true };
@@ -144,6 +195,13 @@ export function useGit() {
 
         // Check for common error patterns
         if (errorMessage.includes('Authentication failed')) {
+          const savedAuth = lookupSavedPassword(url);
+
+          if (savedAuth && retryCount < 1) {
+            console.log('Retrying git clone with proxy-safe saved authentication header...');
+            return gitClone(url, retryCount + 1);
+          }
+
           toast.error(`Authentication failed. Please check your GitHub credentials and try again.`);
           throw error;
         } else if (
@@ -165,6 +223,13 @@ export function useGit() {
           toast.error(`Repository not found. Please check the URL and make sure the repository exists.`);
           throw new Error(`Repository not found. Please check the URL and make sure the repository exists.`);
         } else if (errorMessage.includes('401')) {
+          const savedAuth = lookupSavedPassword(url);
+
+          if (savedAuth && retryCount < 1) {
+            console.log('Retrying git clone after 401 with proxy-safe saved authentication header...');
+            return gitClone(url, retryCount + 1);
+          }
+
           toast.error(`Unauthorized access to repository. Please connect your GitHub account with proper permissions.`);
           throw new Error(
             `Unauthorized access to repository. Please connect your GitHub account with proper permissions.`,

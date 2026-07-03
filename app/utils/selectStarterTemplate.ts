@@ -92,6 +92,11 @@ export const selectStarterTemplate = async (options: { message: string; model: s
   };
   const response = await fetch('/api/llmcall', {
     method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'bolt.diy',
+    },
     body: JSON.stringify(requestBody),
   });
   const respJson: { text: string } = await response.json();
@@ -115,7 +120,12 @@ export const selectStarterTemplate = async (options: { message: string; model: s
 const getGitHubRepoContent = async (repoName: string): Promise<{ name: string; path: string; content: string }[]> => {
   try {
     // Instead of directly fetching from GitHub, use our own API endpoint as a proxy
-    const response = await fetch(`/api/github-template?repo=${encodeURIComponent(repoName)}`);
+    const response = await fetch(`/api/github-template?repo=${encodeURIComponent(repoName)}`, {
+      credentials: 'include',
+      headers: {
+        'X-Requested-With': 'bolt.diy',
+      },
+    });
 
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`);

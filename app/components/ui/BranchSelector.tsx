@@ -56,6 +56,7 @@ export function BranchSelector({
 
       if (provider === 'github') {
         response = await fetch('/api/github-branches', {
+          credentials: 'include',
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -71,6 +72,7 @@ export function BranchSelector({
         }
 
         response = await fetch('/api/gitlab-branches', {
+          credentials: 'include',
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
